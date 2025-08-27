@@ -20,38 +20,66 @@ logging.info(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] started 
 
 current_pipeline = None
 
-def load_pipeline(model_id, device, torch_dtype, variant):
+def load_pipeline(model_id, torch_dtype, variant):
     try:
         global current_pipeline
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] trying to load pipeline: {model_id}')
         
         if current_pipeline is None:
+            print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] Loading model onto multiple GPUs...')
+            print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] Available GPUs: {torch.cuda.device_count()}')
+            
             current_pipeline = StableVideoDiffusionPipeline.from_pretrained(
                 model_id,
                 torch_dtype=torch_dtype,
                 variant=variant
-            ).to(device)
+            )
+            
+            # Distribute model components across both GPUs
+            # Move UNet to GPU 0 (usually the most memory-intensive)
+            current_pipeline.unet = current_pipeline.unet.to('cuda:0')
+            print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] UNet moved to GPU 0')
+            
+            # Move VAE to GPU 1 (decoder/encoder)
+            current_pipeline.vae = current_pipeline.vae.to('cuda:1')
+            print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] VAE moved to GPU 1')
+            
+            # Move scheduler and other components to GPU 0
+            current_pipeline.scheduler = current_pipeline.scheduler.to('cuda:0')
+            
+            # Handle feature extractor if it exists
+            if hasattr(current_pipeline, 'feature_extractor'):
+                current_pipeline.feature_extractor = current_pipeline.feature_extractor.to('cuda:0')
+            
+            # Enable memory optimizations
+            current_pipeline.enable_vae_slicing()
+            print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] VAE slicing enabled')
+            
+            print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] Model successfully distributed across GPUs 0 and 1')
             
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] [success] Pipeline loaded!')
+        return True
     except Exception as e:
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [START] [load_pipeline] [error] Failed to load pipeline: {e}')
         raise
 
-def generate_video(model_id, input_image_path, device, torch_dtype, variant, 
+def generate_video(model_id, input_image_path, torch_dtype, variant, 
                   decode_chunk_size=8, motion_bucket_id=180, noise_aug_strength=0.1,
                   output_path="output_svd.mp4", fps=10):
     try:
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] trying to load pipeline: {model_id}')
-        load_pipeline(model_id, device, torch_dtype, variant)
+        load_pipeline(model_id, torch_dtype, variant)
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] Pipeline loaded!')
         
         # Load input image
         input_image = Image.open(input_image_path)
+        print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] Input image loaded: {input_image.size}')
         
         start_time = time.time()
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] generating video from image: {input_image_path}')
         
-        # Generate video frames
+        # Generate video frames using multi-GPU setup
+        print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] Starting video generation with multi-GPU...')
         frames = current_pipeline(
             input_image,
             decode_chunk_size=decode_chunk_size,
@@ -64,12 +92,14 @@ def generate_video(model_id, input_image_path, device, torch_dtype, variant,
         
         processing_time = time.time() - start_time
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] finished generating video! Saved to {output_path} in {processing_time:.2f}s')
+        print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] Generated {len(frames)} frames')
         
         return {
             "output_path": output_path,
             "processing_time": f"{processing_time:.2f}s",
             "status": "success",
-            "frames_generated": len(frames)
+            "frames_generated": len(frames),
+            "gpus_used": f"GPU 0 and GPU 1"
         }
     except Exception as e:
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [generate_video] [error]: {e}')
@@ -93,7 +123,7 @@ app = FastAPI()
 
 @app.get("/")
 async def root():
-    return 'Hello from video generation server!'
+    return 'Hello from video generation server with Multi-GPU support!'
 
 @app.get("/videos/{video_name}")
 async def get_video(video_name: str):
@@ -107,6 +137,30 @@ async def get_video(video_name: str):
     if not video_name.lower().endswith('.mp4'):
         raise HTTPException(status_code=400, detail="Only MP4 files are supported")
     return FileResponse(video_path, media_type="video/mp4")
+
+@app.get("/gpu_status")
+async def gpu_status():
+    """Check GPU status and memory usage"""
+    try:
+        gpu_info = []
+        for i in range(torch.cuda.device_count()):
+            gpu_name = torch.cuda.get_device_name(i)
+            memory_allocated = torch.cuda.memory_allocated(i) / 1024**3
+            memory_reserved = torch.cuda.memory_reserved(i) / 1024**3
+            gpu_info.append({
+                "gpu_id": i,
+                "name": gpu_name,
+                "memory_allocated_gb": round(memory_allocated, 2),
+                "memory_reserved_gb": round(memory_reserved, 2)
+            })
+        
+        return JSONResponse({
+            "gpu_count": torch.cuda.device_count(),
+            "gpus": gpu_info,
+            "model_loaded": current_pipeline is not None
+        })
+    except Exception as e:
+        return JSONResponse({"error": str(e)})
 
 @app.post("/generate")
 async def generate(request: Request):
@@ -125,7 +179,6 @@ async def generate(request: Request):
             result = generate_video(
                 req_data["model_id"],
                 req_data["input_image_path"],
-                req_data["device"],
                 eval(req_data["torch_dtype"]),
                 req_data.get("variant", "fp16"),
                 req_data.get("decode_chunk_size", 8),
@@ -141,5 +194,20 @@ async def generate(request: Request):
         print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] {e}')
         return JSONResponse({"result_status": 500, "result_data": str(e)})
 
+@app.on_event("startup")
+async def startup_event():
+    """Initialize on startup"""
+    print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [STARTUP] Server starting with {torch.cuda.device_count()} GPUs')
+    for i in range(torch.cuda.device_count()):
+        gpu_name = torch.cuda.get_device_name(i)
+        print(f'[{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}] [STARTUP] GPU {i}: {gpu_name}')
+
 if __name__ == "__main__":
-    uvicorn.run(app, host=f'{os.getenv("VID_IP")}', port=int(os.getenv("VID_PORT")))
+    # Set environment variables for better memory management
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    
+    uvicorn.run(
+        app, 
+        host=os.getenv("VID_IP", "0.0.0.0"), 
+        port=int(os.getenv("VID_PORT", "41054"))
+    )
